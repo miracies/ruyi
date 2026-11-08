@@ -70,7 +70,7 @@ def validate_manual(manual: Any) -> dict:
     """Accept only documented facts, never credentials or arbitrary payloads."""
     if not isinstance(manual, dict):
         raise ValueError("Manual input must be a JSON object")
-    allowed = {"nsx_registered", "nsx_version", "elm_enabled", "vcha_enabled", "sddc_registered",
+    allowed = {"nsx_registered", "nsx_deployment_count", "nsx_version", "elm_enabled", "vcha_enabled", "sddc_registered",
                "aria_operations", "aria_automation", "aria_lifecycle", "principal_storage",
                "new_management_components", "clusters", "vmkernel_tep"}
     if set(manual) - allowed:
@@ -78,6 +78,9 @@ def validate_manual(manual: Any) -> dict:
     for key in ("nsx_registered", "elm_enabled", "vcha_enabled", "sddc_registered", "new_management_components"):
         if manual.get(key) is not None and not isinstance(manual[key], bool):
             raise ValueError(f"{key} must be true, false or null")
+    count = manual.get("nsx_deployment_count")
+    if count is not None and (type(count) is not int or count < 0):
+        raise ValueError("nsx_deployment_count must be a non-negative integer or null")
     for key in ("nsx_version", "aria_lifecycle"):
         if manual.get(key) is not None and (not isinstance(manual[key], str) or len(manual[key]) > 120):
             raise ValueError(f"{key} must be a short string or null")
@@ -141,6 +144,10 @@ class Evaluator:
                      bad_value: bool, recommendation: str) -> None:
         value, origin = self.fact(name, as_bool(observed))
         status = UNKNOWN if value is None else (FAIL if value == bad_value else PASS)
+        if status == PASS:
+            recommendation = "仅此项配置符合要求；其他收敛条件需分别检查。"
+        elif status == UNKNOWN:
+            recommendation = f"确认 {label} 状态；如不符合要求，{recommendation}"
         self.add(rule, "vCenter", label, status, f"{text(value) or '未知'}（{origin}）",
                  f"{label}应为{'否' if bad_value else '是'}", recommendation)
 
@@ -152,10 +159,13 @@ class Evaluator:
         supported = at_least(vc_version, (8, 0, 3))
         if supported and parsed and parsed[:3] == (8, 0, 3):
             supported = build >= 24091160 if build is not None else None
+        advice = ("仅最低版本满足要求；完整升级路径及 NSX 等前置条件仍需另行检查。" if supported is True else
+                  "版本低于最低要求，按官方支持路径规划升级。" if supported is False else
+                  "补充版本和构建号，核对最低版本及完整升级路径。")
         self.add("VC-VERSION", "版本", text(vc.get("name")) or "vCenter",
                  UNKNOWN if supported is None else (PASS if supported else FAIL),
-                 f"{text(vc_version)} build {text(build)}", "至少 vCenter 8.0 Update 3a；还需核对精确升级路径",
-                 "核对 vCenter 版本与构建号，按官方场景先升级。", SCENARIO)
+                 f"{text(vc_version)} build {text(build)}", "仅检查最低版本：vCenter 8.0 Update 3a 或更高",
+                 advice, SCENARIO)
 
         self.check_upgrade_path("vCenter", text(vc.get("name")) or "vCenter", vc_version, build)
         hosts = safe_list(self.inventory.get("hosts"))
@@ -167,10 +177,13 @@ class Evaluator:
             hv = host.get("version")
             floor = at_least(hv, (8, 0, 3))
             name = text(host.get("name")) or "未命名主机"
+            advice = ("仅最低版本满足要求；完整升级路径和硬件兼容仍需另行检查。" if floor is True else
+                      "版本低于最低要求，按官方支持路径规划升级。" if floor is False else
+                      "补充版本和构建号，核对最低版本及完整升级路径。")
             self.add("ESX-VERSION", "版本", name,
                      UNKNOWN if floor is None else (PASS if floor else FAIL),
-                     f"{text(hv)} build {text(host.get('build'))}", "至少 ESX 8.0 Update 3",
-                     "按官方路径升级主机。", SCENARIO)
+                     f"{text(hv)} build {text(host.get('build'))}", "仅检查最低版本：ESX 8.0 Update 3 或更高",
+                     advice, SCENARIO)
             self.check_upgrade_path("ESX", name, hv, to_int(host.get("build")))
 
     def check_upgrade_path(self, kind: str, name: str, value: Any, build: int | None) -> None:
@@ -198,35 +211,86 @@ class Evaluator:
     def check_components(self) -> None:
         nsx = safe_dict(self.inventory.get("nsx"))
         vc = safe_dict(self.inventory.get("vcenter"))
-        if nsx.get("queried"):
+        queried = nsx.get("queried") is True
+        observed_registration = True if queried and nsx.get("vc_registered") is True else None
+        if queried:
             self.add("NSX-CONNECTION", "NSX", text(nsx.get("server")) or "NSX Manager",
                      PASS if nsx.get("version") else UNKNOWN,
                      f"版本={text(nsx.get('version'))}；集群状态={text(nsx.get('cluster_status'))}",
-                     "读取 NSX 版本、集群状态和 Compute Manager 关联",
-                     "检查 NSX 只读凭据、证书和网络；状态仍需在 NSX 中复核。", SCENARIO)
-        self.add("NSX-MULTIPLE", "NSX", text(vc.get("name")) or "vCenter", UNKNOWN,
-                 "单个 NSX Manager 的查询不能证明没有其他注册", "一个 vCenter 不由多个 NSX Manager 管理",
-                 "核对 vCenter 的所有 NSX 注册。", CONFIG)
-        registered, origin = self.fact("nsx_registered", as_bool(nsx.get("vc_registered")))
+                     "仅检查能否读取 NSX 版本",
+                     "仅版本读取成功；集群健康和 vCenter 注册关联需单独核对。" if nsx.get("version") else
+                     "检查 NSX 只读凭据、证书和网络后重试。", SCENARIO)
+
+        # A single manager can prove its own association, but cannot prove that
+        # other managers are absent. Only an explicit inventory-wide attestation
+        # can establish the total number of independent NSX deployments.
+        manual_registered = as_bool(self.manual.get("nsx_registered"))
+        supplied_count = self.manual.get("nsx_deployment_count")
+        claims = []
+        if observed_registration is True:
+            claims.append(("已查询的 NSX 与该 vCenter 关联", True))
+        if manual_registered is not None:
+            claims.append(("人工确认存在注册" if manual_registered else "人工确认无注册", manual_registered))
+        if supplied_count is not None:
+            claims.append((f"人工确认独立实例总数={supplied_count}", supplied_count > 0))
+        conflict = any(value for _, value in claims) and any(not value for _, value in claims)
+        registered = None if conflict or not claims else claims[0][1]
+        origin = "；".join(claim for claim, _ in claims)
+        if conflict:
+            registration_observed = f"信息冲突：{origin}"
+        elif registered is not None:
+            registration_observed = f"{'已注册' if registered else '未注册'}（{origin}）"
+        elif queried:
+            registration_observed = "已尝试查询一个 NSX Manager，但未确认此 vCenter 的全部注册情况"
+        else:
+            registration_observed = "未查询 NSX Manager，且未人工确认此 vCenter 是否存在注册"
+
+        count = supplied_count if supplied_count is not None else (0 if manual_registered is False else None)
+        if conflict:
+            multiple_status, multiple_observed = UNKNOWN, registration_observed
+            multiple_advice = "重新核对人工输入和已查询 NSX 的注册关联，解决冲突后重试。"
+        elif count is not None:
+            multiple_status = PASS if count <= 1 else FAIL
+            multiple_observed = f"人工确认独立 NSX Manager 实例总数={count}"
+            multiple_advice = ("仅确认实例数量符合要求；版本和其他前置条件仍需检查。" if count <= 1 else
+                               "多个独立 NSX Manager 实例管理同一 vCenter；按官方支持场景规划处理。")
+        else:
+            multiple_status = UNKNOWN
+            if registered is True:
+                multiple_observed = "已确认存在 NSX 注册，但未确认独立实例总数"
+            elif queried:
+                multiple_observed = "仅尝试查询一个 NSX Manager，无法确认此 vCenter 的全部实例数量"
+            else:
+                multiple_observed = "未查询 NSX Manager，且未人工确认独立实例总数"
+            multiple_advice = "核对管理此 vCenter 的全部独立 NSX Manager 实例，并在人工输入中填写总数。"
+        self.add("NSX-MULTIPLE", "NSX", text(vc.get("name")) or "vCenter", multiple_status,
+                 multiple_observed, "管理同一 vCenter 的独立 NSX Manager 实例不超过 1 个",
+                 multiple_advice, CONFIG)
         self.add("NSX-REGISTRATION", "NSX", text(vc.get("name")) or "vCenter",
                  UNKNOWN if registered is None else PASS,
-                 f"{text(registered) or '未知'}（{origin}）", "确认已有 NSX 注册状态",
-                 "确认所有关联的 NSX Manager；单个 NSX 查询不能证明其他 Manager 不存在。", SCENARIO)
+                 registration_observed, "确认此 vCenter 是否有 NSX 注册",
+                 "已确认注册状态；实例数量和版本需分别核对。" if registered is not None else
+                 "核对所有 NSX 注册；单个 NSX 的查询结果不能证明不存在其他注册。", SCENARIO)
         if registered is False:
             ready = at_least(vc.get("version"), (9, 1))
             self.add("VC-NO-NSX", "版本", "无 NSX 注册的 vCenter",
                      UNKNOWN if ready is None else (PASS if ready else FAIL), vc.get("version"),
                      "无已有 NSX 注册时，收敛前先升级 vCenter 至 9.1.x",
-                     "先按官方升级路径升级 vCenter。", SCENARIO)
+                     "仅确认无 NSX 时的 vCenter 版本前置条件；完整升级路径仍需核对。" if ready is True else
+                     "按官方升级路径核对并规划 vCenter 升级。", SCENARIO)
         elif registered is None:
             self.add("VC-NO-NSX", "版本", "vCenter/NSX 前置条件", UNKNOWN, "NSX 注册状态未知",
                      "先确认是否有已有 NSX 注册", "确认注册状态后重跑。", SCENARIO)
         else:
-            nsx_version, nsx_version_origin = self.fact("nsx_version", nsx.get("version") or None)
+            # A queried manager's version is relevant only after its association
+            # to this vCenter has been established.
+            observed_version = (nsx.get("version") or None) if observed_registration else None
+            nsx_version, nsx_version_origin = self.fact("nsx_version", observed_version)
             floor = at_least(nsx_version, (4, 2, 1))
             self.add("NSX-VERSION", "NSX", text(nsx.get("server")) or "NSX Manager",
                      UNKNOWN if floor is None else (PASS if floor else FAIL), f"{text(nsx_version) or '未知'}（{nsx_version_origin}）",
-                     "已有 NSX 至少为 4.2.1，且路径须受目标版本支持",
+                     "仅检查已有 NSX 的最低版本：4.2.1 或更高",
+                     "仅最低版本满足要求；完整升级路径仍需核对。" if floor is True else
                      "确认 NSX 版本及互操作性矩阵。", SCENARIO)
             parsed = version(nsx_version)
             known_nsx = parsed == (4, 2, 4, 0, 0, 25410638)
@@ -248,10 +312,12 @@ class Evaluator:
             value = component.get("version")
             meets = at_least(value, minimum) if present is True else None
             state = NA if present is False else (UNKNOWN if meets is None else (PASS if meets else FAIL))
+            advice = ("仅最低版本满足要求；升级路径和组件依赖仍需核对。" if state == PASS else
+                      "已确认组件不存在，此项不适用。" if state == NA else
+                      "补充组件版本，按对应场景核对最低版本和前置升级顺序。")
             self.add(key.upper(), "Aria", label, state,
                      "人工确认不存在" if present is False else f"人工录入版本：{text(value) or '未知'}",
-                     "最低版本 " + ".".join(map(str, minimum)),
-                     "按对应场景检查组件版本和前置升级顺序。", SCENARIO)
+                     "仅检查最低版本 " + ".".join(map(str, minimum)), advice, SCENARIO)
         self.add("ARIA-LIFECYCLE", "Aria", "Suite Lifecycle / Identity", UNKNOWN,
                  self.manual.get("aria_lifecycle") or "未提供", "确认组件身份、版本及依赖关系",
                  "结合官方场景和升级规划工具确认。", SCENARIO)
@@ -262,7 +328,9 @@ class Evaluator:
             connected = as_bool(vc.get("connection_ok"))
             self.add("VC-CONNECTION", "vCenter", text(vc.get("name")) or "vCenter",
                      PASS if connected is True else UNKNOWN, "已连接" if connected else "未连接",
-                     "能够使用只读账号连接目标 vCenter", "核对网络、TLS 证书和只读账号。")
+                     "能够使用只读账号连接目标 vCenter",
+                     "仅连接成功；清单可见性和各接口权限仍需分别确认。" if connected is True else
+                     "核对网络、TLS 证书和只读账号。")
         for error in safe_list(self.inventory.get("collection_errors")):
             error = safe_dict(error)
             source = text(error.get("source")) or "未知数据源"
@@ -303,7 +371,9 @@ class Evaluator:
             kinds = [text(safe_dict(n).get("switch_kind")).lower() for n in networks]
             network_status = PASS if all(k == "vds" for k in kinds) else (FAIL if len(kinds) == 1 and kinds[0] == "standard" else UNKNOWN)
         self.add("VC-VM-NETWORK", "网络", "vCenter 虚拟机网络", network_status, networks,
-                 "vCenter 部署网络使用 VDS", "确认管理网卡并按官方流程迁移至 VDS。",
+                 "vCenter 部署网络使用 VDS",
+                 "仅确认网卡连接的交换机类型；网络连通性和容量需单独验证。" if network_status == PASS else
+                 "确认管理网卡并按官方流程迁移至 VDS。",
                  "https://knowledge.broadcom.com/external/article/441146")
         self.add("INVENTORY-VISIBILITY", "vCenter", "清单权限", UNKNOWN,
                  "vCenter 可能按权限过滤对象", "账号可读取整个 vCenter 的清单及配置",
@@ -337,10 +407,14 @@ class Evaluator:
             else:
                 drs_status = PASS
             self.add("DRS", "计算", name, drs_status, f"enabled={text(drs_enabled)}; mode={drs_mode}",
-                     "适用集群使用全自动 DRS", "将适用集群的 DRS 设置为全自动。")
+                     "适用集群使用全自动 DRS",
+                     "仅 DRS 自动化级别满足要求；HA 和容量需单独检查。" if drs_status == PASS else
+                     "单主机集群不适用此项；仍需确认文档中的其他例外条件。" if drs_status == NA else
+                     "确认集群主机数及 DRS 设置，适用集群使用全自动 DRS。")
             image = as_bool(c.get("lifecycle_image"))
             status = NA if single else (UNKNOWN if image is None else (PASS if image else FAIL))
             self.add("VLCM", "计算", name, status, image, "适用集群使用 vSphere Lifecycle Manager 映像",
+                     "仅确认采用映像管理；目标映像兼容性和合规性需另行检查。" if status == PASS else
                      "确认 vLCM 映像状态；基线集群应按文档转换。")
             self.check_shared_storage(c, hosts)
             self.check_vsan(c, count)
@@ -360,7 +434,8 @@ class Evaluator:
                      "至少一个数据存储对集群所有主机可访问且可写", "检查数据存储挂载权限。")
             return
         ids = [text(i) for i in ids]
-        incomplete = not stores or any(i not in hosts or text(hosts[i].get("connection_state")).lower() != "connected" for i in ids)
+        all_connected = all(i in hosts and text(hosts[i].get("connection_state")).lower() == "connected" for i in ids)
+        incomplete = not stores or not all_connected
         shared = []
         for ds in stores:
             ds = safe_dict(ds)
@@ -375,10 +450,14 @@ class Evaluator:
                     incomplete = True
             if all(i in by_host and by_host[i].get("accessible") is True and by_host[i].get("mounted") is True
                    and text(by_host[i].get("access_mode")).lower() == "readwrite" for i in ids):
-                shared.append(text(ds.get("name")))
-        status = PASS if shared else (UNKNOWN if incomplete else FAIL)
-        self.add("SHARED-STORAGE", "存储", name, status, ", ".join(shared) or "未找到全主机可写存储",
-                 "至少一个数据存储对集群所有主机可访问且可写", "检查各主机存储挂载和访问模式。")
+                shared.append(text(ds.get("name")) or "未命名数据存储")
+        status = PASS if shared and all_connected else (UNKNOWN if incomplete else FAIL)
+        observed = f"{', '.join(shared)}；{len(ids)} 台主机均已挂载且可读写" if status == PASS else (
+            f"发现候选数据存储 {', '.join(shared)}，但主机连接状态未完整确认" if shared else "未找到全主机可写存储")
+        advice = ("仅共享挂载和读写条件通过；容量、硬件兼容及适用的 vSAN 专项仍需核验。" if status == PASS else
+                  "检查各主机连接、数据存储挂载和访问模式。")
+        self.add("SHARED-STORAGE", "存储", name, status, observed,
+                 "仅检查共享挂载：至少一个数据存储对集群所有主机可访问且可写", advice)
 
     def check_vsan(self, cluster: dict, count: int | None) -> None:
         name = text(cluster.get("name")) or "集群"
@@ -398,7 +477,8 @@ class Evaluator:
                      "核对拉伸、ROBO 和 witness 配置", "检查 vSAN 查询权限。")
             return
         if not stretched:
-            self.add("VSAN-TOPOLOGY", "vSAN", name, PASS, "非拉伸 vSAN", "检查适用的 vSAN 拓扑")
+            self.add("VSAN-TOPOLOGY", "vSAN", name, PASS, "非拉伸 vSAN", "仅检查是否需要拉伸集群拓扑规则",
+                     "当前不是拉伸集群；vSAN 健康、硬件兼容及容量仍需核验。")
             return
         witness = as_bool(vsan.get("witness_present"))
         if count == 2:
@@ -469,13 +549,16 @@ class Evaluator:
             self.add("VDS-PRESENT", "网络", "vCenter", state, "未发现 VDS", "vCenter 需要 VDS 8.0 或更高版本",
                      "核对 VDS 清单和权限。")
         else:
-            self.add("VDS-PRESENT", "网络", "vCenter", PASS, f"发现 {len(switches)} 个 VDS", "vCenter 需要 VDS")
+            self.add("VDS-PRESENT", "网络", "vCenter", PASS, f"发现 {len(switches)} 个 VDS", "仅检查 vCenter 是否存在 VDS",
+                     "已发现 VDS；版本、适配器连接和上联需分别检查。")
         for switch in switches:
             switch = safe_dict(switch)
             supported = at_least(switch.get("version"), (8, 0))
             self.add("VDS-VERSION", "网络", text(switch.get("name")) or "VDS",
                      UNKNOWN if supported is None else (PASS if supported else FAIL), switch.get("version"),
-                     "VDS 8.0 或更高版本", "确认该 VDS 的用途及升级计划。")
+                     "仅检查 VDS 版本：8.0 或更高",
+                     "仅版本满足要求；适配器连接和上联需分别检查。" if supported is True else
+                     "确认该 VDS 的用途及升级计划。")
         for h in safe_list(self.inventory.get("hosts")):
             h = safe_dict(h)
             name = text(h.get("name")) or "主机"
@@ -491,7 +574,8 @@ class Evaluator:
                 kind = text(a.get("switch_kind")).lower()
                 status = PASS if kind == "vds" else (FAIL if kind == "standard" else UNKNOWN)
                 self.add("VMK-VDS", "网络", obj, status, kind or "未知", "VMkernel 使用 VDS",
-                         "迁移适用 VMkernel 至 VDS；标准交换机可继续与 VDS 共存。")
+                         "仅确认此适配器使用 VDS；地址和连通性需分别检查。" if status == PASS else
+                         "确认交换机类型，迁移适用 VMkernel 至 VDS；标准交换机可继续与 VDS 共存。")
                 dhcp, tep = as_bool(a.get("dhcp")), as_bool(a.get("is_nsx_tep"))
                 supplied_tep = safe_dict(safe_dict(self.manual.get("vmkernel_tep")).get(name)).get(text(a.get("name")))
                 if supplied_tep is not None:
@@ -503,7 +587,9 @@ class Evaluator:
                 else:
                     status = UNKNOWN
                 self.add("VMK-DHCP", "网络", obj, status, f"DHCP={text(dhcp)}；NSX TEP={text(tep)}",
-                         "静态 VMkernel；NSX Host TEP 可动态分配", "确认适配器用途并配置受支持的地址。")
+                         "静态 VMkernel；NSX Host TEP 可动态分配",
+                         "仅地址分配方式满足要求；网络连通性需单独验证。" if status == PASS else
+                         "确认适配器用途并配置受支持的地址。")
                 if a.get("vmotion") is True:
                     group = text(a.get("switch_id")) + "/" + text(a.get("portgroup"))
                     if group != "/" and text(a.get("portgroup")):
@@ -561,6 +647,7 @@ def build_report(results: list[dict], target: str, inventory: dict) -> dict:
                      "vCenter": text(safe_dict(inventory.get("vcenter")).get("name")),
                      "检查时间(UTC)": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                      "规则依据": "Broadcom VCF 9.1 文档；规则快照 2026-11-02",
+                     "单项状态说明": "通过仅表示该行列出的条件满足；升级路径、硬件、容量等其他条件需分别检查。",
                      "说明": "仅供收敛准备评估，最终以官方预检查和最新支持矩阵为准。"},
         "summary": {**summaries, "状态计数": dict(Counter(r.get("status", UNKNOWN) for r in results))},
         "results": results,

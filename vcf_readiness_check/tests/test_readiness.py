@@ -89,6 +89,93 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(find(report, "NSX-REGISTRATION")["status"], readiness.UNKNOWN)
         self.assertIn("冲突", find(report, "NSX-REGISTRATION")["observed"])
 
+    def test_nsx_multiple_uses_complete_attestation_and_reports_conflicts(self):
+        env = inventory()
+        env["nsx"] = {"queried": False, "vc_registered": None}
+        report = readiness.evaluate(env, {}, "9.1.1.0")
+        self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.UNKNOWN)
+        self.assertIn("未查询", find(report, "NSX-MULTIPLE")["observed"])
+
+        # A failed query or a single unassociated manager cannot establish that
+        # the vCenter has no other NSX registrations.
+        for nsx in ({"queried": True, "vc_registered": None},
+                    {"queried": True, "vc_registered": False, "version": "4.2.4"}):
+            env["nsx"] = nsx
+            report = readiness.evaluate(env, {}, "9.1.1.0")
+            self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.UNKNOWN)
+            self.assertEqual(find(report, "NSX-REGISTRATION")["status"], readiness.UNKNOWN)
+
+        env["nsx"] = {"queried": True, "vc_registered": True, "version": "4.2.4.0.0.25410638"}
+        report = readiness.evaluate(env, {}, "9.1.1.0")
+        self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.UNKNOWN)
+        self.assertEqual(find(report, "NSX-REGISTRATION")["status"], readiness.PASS)
+        self.assertEqual(find(report, "NSX-VERSION")["status"], readiness.PASS)
+        for count, expected in ((1, readiness.PASS), (2, readiness.FAIL), (3, readiness.FAIL)):
+            report = readiness.evaluate(env, {"nsx_deployment_count": count}, "9.1.1.0")
+            self.assertEqual(find(report, "NSX-MULTIPLE")["status"], expected)
+            self.assertIn(str(count), find(report, "NSX-MULTIPLE")["observed"])
+
+        for facts in ({"nsx_registered": False}, {"nsx_deployment_count": 0},
+                      {"nsx_registered": True, "nsx_deployment_count": 0}):
+            report = readiness.evaluate(env, facts, "9.1.1.0")
+            self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.UNKNOWN)
+            self.assertEqual(find(report, "NSX-REGISTRATION")["status"], readiness.UNKNOWN)
+            self.assertIn("冲突", find(report, "NSX-MULTIPLE")["observed"])
+            self.assertEqual(find(report, "VC-NO-NSX")["status"], readiness.UNKNOWN)
+
+        env["nsx"] = {"queried": False, "vc_registered": None}
+        for facts in ({"nsx_registered": False}, {"nsx_deployment_count": 0}):
+            report = readiness.evaluate(env, facts, "9.1.1.0")
+            self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.PASS)
+            self.assertEqual(find(report, "VC-NO-NSX")["status"], readiness.FAIL)
+        report = readiness.evaluate(env, {"nsx_registered": True}, "9.1.1.0")
+        self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.UNKNOWN)
+        report = readiness.evaluate(env, {"nsx_registered": False, "nsx_deployment_count": 1}, "9.1.1.0")
+        self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.UNKNOWN)
+        self.assertEqual(find(report, "NSX-REGISTRATION")["status"], readiness.UNKNOWN)
+        for invalid in (True, -1, 1.5, "1"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                readiness.evaluate(env, {"nsx_deployment_count": invalid}, "9.1.1.0")
+
+    def test_unassociated_nsx_version_does_not_certify_registered_nsx(self):
+        env = inventory()
+        env["nsx"] = {"queried": True, "vc_registered": None, "version": "4.2.4.0.0.25410638"}
+        facts = {"nsx_registered": True, "nsx_deployment_count": 1}
+        report = readiness.evaluate(env, facts, "9.1.1.0")
+        self.assertEqual(find(report, "NSX-MULTIPLE")["status"], readiness.PASS)
+        self.assertEqual(find(report, "NSX-VERSION")["status"], readiness.UNKNOWN)
+        facts["nsx_version"] = "4.2.4.0.0.25410638"
+        self.assertEqual(find(readiness.evaluate(env, facts, "9.1.1.0"), "NSX-VERSION")["status"], readiness.PASS)
+
+    def test_pass_results_explain_scope_and_do_not_hide_failed_checks(self):
+        env = inventory()
+        env["clusters"][0]["vsan"] = {"enabled": True, "stretched": False}
+        report = readiness.evaluate(env, manual(), "9.1.0.0")
+        vc = find(report, "VC-VERSION")
+        self.assertEqual(vc["status"], readiness.PASS)
+        self.assertIn("仅检查最低版本", vc["expected"])
+        self.assertIn("升级路径", vc["recommendation"])
+        self.assertEqual(find(report, "VERSION-PATH", "vc.example.test")["status"], readiness.FAIL)
+        shared = find(report, "SHARED-STORAGE")
+        self.assertEqual(shared["status"], readiness.PASS)
+        self.assertIn("共享挂载", shared["expected"])
+        self.assertIn("硬件兼容", shared["recommendation"])
+        self.assertIn("容量", shared["recommendation"])
+        topology = find(report, "VSAN-TOPOLOGY")
+        self.assertEqual(topology["status"], readiness.PASS)
+        self.assertIn("非", topology["observed"])
+        self.assertIn("硬件兼容", topology["recommendation"])
+        vmk = find(report, "VMK-VDS", "esx1/vmk0")
+        self.assertEqual(vmk["status"], readiness.PASS)
+        self.assertIn("仅确认", vmk["recommendation"])
+        self.assertIn("通过仅表示", report["metadata"]["单项状态说明"])
+        self.assertTrue(report["summary"]["简单部署"].startswith("不满足"))
+
+        # Cached datastore mount flags cannot prove access on a disconnected host.
+        env["hosts"][0]["connection_state"] = "Disconnected"
+        report = readiness.evaluate(env, manual(), "9.1.1.0")
+        self.assertEqual(find(report, "SHARED-STORAGE")["status"], readiness.UNKNOWN)
+
     def test_vcenter_flags_single_host_and_drs(self):
         env = inventory()
         env["vcenter"].update(elm_enabled=True, vcha_enabled=True)
@@ -221,6 +308,26 @@ class WorkbookTests(unittest.TestCase):
             self.assertEqual(sheet["I2"].value, "查看依据")
             self.assertIsNone(sheet["I3"].hyperlink)
             self.assertEqual(wb["检查汇总"]["B2"].data_type, "s")
+
+    def test_workbook_exposes_single_check_scope_and_nsx_evidence(self):
+        report = readiness.evaluate(inventory(), {"nsx_deployment_count": 1}, "9.1.1.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.xlsx"
+            write_report.write_workbook(report, path)
+            wb = load_workbook(path, data_only=False)
+            overview, detail = wb["检查汇总"], wb["检查明细"]
+            self.assertEqual(detail["E1"].value, "单项状态")
+            overview_values = {row[0].value: row[1].value for row in overview.iter_rows(min_row=2)}
+            self.assertEqual(overview_values["单项状态说明"], report["metadata"]["单项状态说明"])
+            rows = {row[0].value: row for row in detail.iter_rows(min_row=2)}
+            for rule in ("NSX-MULTIPLE", "VC-VERSION", "SHARED-STORAGE"):
+                result = find(report, rule)
+                row = rows[rule]
+                self.assertEqual(row[4].value, result["status"])
+                self.assertEqual(row[5].value, result["observed"])
+                self.assertEqual(row[6].value, result["expected"])
+                self.assertEqual(row[7].value, result["recommendation"])
+                self.assertEqual(row[8].hyperlink.target, result["source"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,7 +17,7 @@ from openpyxl.utils import get_column_letter
 
 COLUMNS = [
     ("规则ID", "id", 19), ("类别", "category", 16), ("对象", "object", 30),
-    ("部署模式", "profile", 15), ("状态", "status", 13), ("实际值", "observed", 42),
+    ("部署模式", "profile", 15), ("单项状态", "status", 13), ("实际值", "observed", 42),
     ("要求", "expected", 50), ("建议", "recommendation", 52), ("依据", "source", 38),
 ]
 COLORS = {"通过": "D9EAD3", "不通过": "F4CCCC", "警告": "FFF2CC",
@@ -58,6 +60,19 @@ def header(sheet, labels: list[str]) -> None:
     sheet.freeze_panes = "A2"
 
 
+def readable_row_height(values: list[object], widths: list[int]) -> float:
+    """Allow wrapped Chinese and Latin guidance to be readable on opening."""
+    lines = 1
+    for value, width in zip(values, widths):
+        paragraphs = str(value or "").splitlines() or [""]
+        cell_lines = 0
+        for paragraph in paragraphs:
+            units = sum(2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1 for ch in paragraph)
+            cell_lines += max(1, math.ceil(units / max(1, width - 4)))
+        lines = max(lines, cell_lines)
+    return min(170, max(20, lines * 17))
+
+
 def write_workbook(report: dict, output: Path) -> None:
     wb = Workbook()
     overview = wb.active
@@ -73,6 +88,7 @@ def write_workbook(report: dict, output: Path) -> None:
     for row in overview.iter_rows(min_row=2):
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
+        overview.row_dimensions[row[0].row].height = readable_row_height([cell.value for cell in row], [23, 110])
 
     detail = wb.create_sheet("检查明细")
     header(detail, [item[0] for item in COLUMNS])
@@ -95,6 +111,9 @@ def write_workbook(report: dict, output: Path) -> None:
             link.value = "查看依据"
             link.hyperlink = url
             link.font = Font(name="Microsoft YaHei", color="0563C1", underline="single")
+        row = detail[detail.max_row]
+        detail.row_dimensions[detail.max_row].height = readable_row_height(
+            [cell.value for cell in row], [item[2] for item in COLUMNS])
     detail.auto_filter.ref = detail.dimensions
     output.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output)

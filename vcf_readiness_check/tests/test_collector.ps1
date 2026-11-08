@@ -14,6 +14,7 @@ function Assert-True($Value, [string]$Message) { if (-not $Value) { throw "Asser
 try {
     $facts = Join-Path $testDir 'manual.json'
     @{ aria_operations = @{ present = $true; version = '8.18.6' }; aria_automation = @{ present = $true; version = '8.18.1' };
+        nsx_deployment_count = 1;
         principal_storage = 'external'; new_management_components = $true;
         clusters = @{ 'domain-c1' = @{ witness_separate_zone = $true } } } |
         ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $facts -Encoding utf8
@@ -31,6 +32,7 @@ try {
     Assert-True ($inv.vcenter.vcha_enabled -eq $false -and $inv.vcenter.elm_enabled -eq $false) 'VCHA and ELM reads'
     Assert-True ($inv.clusters[0].lifecycle_image -eq $true) 'vLCM enablement was collected'
     Assert-True ($inv.nsx.vc_registered -eq $true -and $inv.nsx.version -like '4.2.4*') 'NSX association and version'
+    Assert-True (@($report.results | Where-Object { $_.id -eq 'NSX-MULTIPLE' -and $_.status -eq '通过' }).Count -eq 1) 'attested NSX deployment count is used'
     Assert-True ($inv.hosts[0].vmkernel.Count -eq 2 -and $inv.hosts[0].vmkernel[0].switch_kind -eq 'vds') 'VMkernel network'
     Assert-True ($inv.hosts[0].vmkernel[1].portgroup -eq 'dvportgroup-1') 'distributed VMkernel port group key'
     Assert-True ($inv.hosts[0].hardware.components[0].vid -eq '8086') 'PCI ID normalization'
@@ -38,6 +40,9 @@ try {
     Assert-True (@($report.results | Where-Object { $_.id -eq 'SHARED-STORAGE' -and $_.status -eq '通过' }).Count -eq 1) 'shared storage result'
     Assert-True (Test-Path -LiteralPath (Join-Path $run.FullName 'report.xlsx')) 'Excel report exists'
 
+    $unknownFacts = Get-Content -Raw -LiteralPath $facts | ConvertFrom-Json -AsHashtable
+    $unknownFacts.Remove('nsx_deployment_count')
+    $unknownFacts | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $facts -Encoding utf8
     $env:VCF_MOCK_NSX_FAILURE = '1'
     $env:VCF_MOCK_VSAN_STRETCHED = '1'
     $env:VCF_MOCK_CIS_DENIED = '1'
@@ -49,6 +54,7 @@ try {
     $failed = Get-Content -Raw -LiteralPath (Join-Path $failedRun.FullName 'report.json') | ConvertFrom-Json -AsHashtable
     $stretched = Get-Content -Raw -LiteralPath (Join-Path $failedRun.FullName 'inventory.json') | ConvertFrom-Json -AsHashtable
     Assert-True (@($failed.results | Where-Object { $_.id -eq 'NSX-CONNECTION' -and $_.status -eq '待确认' }).Count -eq 1) 'unreachable NSX is unknown'
+    Assert-True (@($failed.results | Where-Object { $_.id -eq 'NSX-MULTIPLE' -and $_.status -eq '待确认' }).Count -eq 1) 'unreachable NSX does not prove the deployment count'
     Assert-True (@($failed.results | Where-Object { $_.id -eq 'COLLECTION-ERROR' -and $_.observed -eq 'PermissionDenied' }).Count -eq 2) 'CIS authorization failures are classified'
     Assert-True ($stretched.clusters[0].vsan.fault_domain_host_counts.Count -eq 2) 'vSAN fault domains were collected'
     Assert-True (@($failed.results | Where-Object { $_.id -eq 'VSAN-STRETCHED' -and $_.status -eq '通过' }).Count -eq 1) 'vSAN 9.1.1 topology result'

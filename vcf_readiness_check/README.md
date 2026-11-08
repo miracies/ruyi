@@ -49,7 +49,8 @@ $nsxCredential = Get-Credential -Message 'NSX 只读账号'
 
 | 字段 | 含义 |
 | --- | --- |
-| `nsx_registered` | 已确认的 vCenter NSX 注册状态：`true`、`false` 或 `null`。单独查询一个 NSX Manager 不能证明不存在其他注册。 |
+| `nsx_registered` | 已确认的 vCenter NSX 注册状态：`true`、`false` 或 `null`。`false` 表示已核实没有任何 NSX 注册，不能仅凭未提供 `-NsxServer` 或单个 Manager 查询失败填写。 |
+| `nsx_deployment_count` | 人工核实管理此 vCenter 的**独立 NSX Manager 实例/部署总数**：`0`、`1`、`2` 等非负整数，未知时为 `null`。一个 NSX Manager 集群的多个节点属于同一个实例，不按节点数填写。`0`、`1` 在多实例检查中通过，`2` 或更多为不通过。与注册状态或已采集关联冲突时标记待确认。 |
 | `nsx_version` | 无法采集时可填已确认的 NSX 版本和构建号；与采集值冲突时不会覆盖采集结果。 |
 | `elm_enabled`、`vcha_enabled`、`sddc_registered` | 人工确认的状态；与自动采集冲突时标记待确认。 |
 | `aria_operations`、`aria_automation` | 使用 `{"present": true, "version": "8.18.6"}` 的形式。不存在时 `present` 为 `false`；未知时为 `null`。 |
@@ -63,6 +64,8 @@ $nsxCredential = Get-Credential -Message 'NSX 只读账号'
 
 ```json
 {
+  "nsx_registered": true,
+  "nsx_deployment_count": 1,
   "aria_operations": {"present": true, "version": "8.18.6"},
   "aria_automation": {"present": true, "version": "8.18.1"},
   "principal_storage": "vsan",
@@ -76,11 +79,12 @@ $nsxCredential = Get-Credential -Message 'NSX 只读账号'
 
 ## 结果解释和边界
 
-- 单项状态为“通过、不通过、警告、待确认、不适用”。汇总按不通过、待确认、警告的顺序反映最严重状态；即使没有发现阻断项，也必须完成官方预检查。
+- 单项状态为“通过、不通过、警告、待确认、不适用”。**通过只表示该行“要求”所列条件满足**：例如 vCenter 最低版本通过不代表完整升级路径通过；共享数据存储读写通过不代表硬件兼容或容量通过。报告同时列明每项范围和后续检查。汇总按不通过、待确认、警告的顺序反映最严重状态；即使没有发现阻断项，也必须完成官方预检查。
+- NSX 多实例检查不会把单个 Manager 的查询当成全部注册清单。未查询时报告写明未查询；已人工确认没有任何注册，或提供完整独立实例总数后，该项可得出通过/不通过。仅确认有注册而未确认总数时仍为待确认。若已有 NSX，只有已确认与该 vCenter 关联的 Manager，其自动采集版本才用于该 vCenter 的版本判断。
 - 版本检查区分最低版本与精确升级路径。已编码的回退版本示例包括 vCenter/ESX 8.0 U3j、U3k 和 NSX 4.2.4 的指定构建；其他构建或补丁需在[互操作性矩阵](https://interopmatrix.broadcom.com/)确认。规则来源包括 [KB 450972](https://knowledge.broadcom.com/external/article/450972) 和 [KB 448135](https://knowledge.broadcom.com/external/article/448135)。
 - 检查 DRS、vLCM、VDS、VMkernel、共享存储、vSAN 拓扑和双节点 ROBO 等。单主机集群及独立主机按文档例外提示人工管理。两节点 vSAN 同时涉及 ROBO 和主集群条件，即使基础条件满足也需 Installer 复核。
 - 服务器 HCL 查询使用现有兼容性工具的查询客户端；型号候选本身不足以确认 CPU、BIOS 和目标补丁，结果保持待确认。I/O 只有在详情中的四项 PCI ID 唯一匹配、当前驱动与固件和 `ESXi 9.1` 认证组合精确一致、且记录不含需复核的说明或限制时才标记通过；目标映像驱动、目标补丁、vSAN 磁盘和 OEM 附加组件仍须单独核验。未找到记录、多个候选或接口错误不视为不兼容或通过。
-- 全部 NSX 注册、SDDC Manager 关联、第三方虚拟交换机、自定义端口、部署网络视角下的 DNS/NTP/端口、许可和详细容量规划无法仅靠当前采集保证，报告会列为待确认。人工输入和自动采集冲突时也会标记待确认。
+- 全部 NSX 注册、SDDC Manager 关联、第三方虚拟交换机、自定义端口、部署网络视角下的 DNS/NTP/端口、许可和详细容量规划无法仅靠当前采集保证，报告会列为待确认或要求人工确认。人工输入和自动采集冲突时也会标记待确认。
 - 本工具只用于“现有 vSphere 收敛到新的 VCF 管理域”；导入已有 VCF 工作负载域和现有 VCF 升级需要不同规则。
 
 ## 测试

@@ -1,5 +1,6 @@
 {
   "nsx_registered": null,
+  "nsx_deployment_count": null,
   "nsx_version": null,
   "elm_enabled": null,
   "vcha_enabled": null,
