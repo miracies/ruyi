@@ -1,0 +1,14 @@
+{
+  "nsx_registered": null,
+  "nsx_version": null,
+  "elm_enabled": null,
+  "vcha_enabled": null,
+  "sddc_registered": null,
+  "aria_operations": {"present": true, "version": null},
+  "aria_automation": {"present": true, "version": null},
+  "aria_lifecycle": null,
+  "principal_storage": null,
+  "new_management_components": null,
+  "clusters": {},
+  "vmkernel_tep": {}
+}
